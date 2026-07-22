@@ -27,8 +27,13 @@ returned in the timezone requested via --timezone (default: UTC) - make
 sure your input timestamps are in the same timezone, or pass "auto" to
 have Open-Meteo use the local timezone of each point.
 
+The output format follows the extension of the output path: .xlsx/.xls
+writes an Excel file (timestamps become real datetime cells), anything
+else writes CSV.
+
 Usage:
     python nearest_point.py input.xlsx output.csv
+    python nearest_point.py input.xlsx output.xlsx
     python nearest_point.py input.csv output.csv --timezone auto
 """
 
@@ -39,53 +44,25 @@ import time
 import pandas as pd
 import requests
 
-BASE_URL = "https://archive-api.open-meteo.com/v1/archive"
-
-DEFAULT_ATTRIBUTES = "temperature_2m,wind_speed_10m,wind_direction_10m,shortwave_radiation,direct_normal_irradiance,diffuse_radiation"
+from weather_common import (
+    DEFAULT_ATTRIBUTES,
+    fetch_weather_data,
+    nearest_data_row,
+    write_output_file,
+)
 
 
 def fetch_year_data(lat, lon, year, attributes, timezone="UTC", session=None, retries=3):
     """
-    Calls the Open-Meteo Historical Weather API for a single point/year and
-    returns a DataFrame with a proper 'timestamp' column, plus the actual
-    grid-cell lat/lon Open-Meteo matched us to.
+    Calls the Open-Meteo Historical Weather API for a single point on
+    June 2nd of the given year and returns a DataFrame with a proper
+    'timestamp' column, plus the actual grid-cell lat/lon Open-Meteo
+    matched us to.
     """
-    session = session or requests.Session()
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "start_date": f"{year}-06-02",
-        "end_date": f"{year}-06-02",
-        "hourly": attributes,
-        "timezone": timezone,
-    }
-
-    last_err = None
-    for attempt in range(retries):
-        try:
-            resp = session.get(BASE_URL, params=params, timeout=60)
-            resp.raise_for_status()
-            payload = resp.json()
-
-            if payload.get("error"):
-                raise ValueError(f"Open-Meteo error for {lat},{lon},{year}: {payload.get('reason')}")
-
-            hourly = payload.get("hourly")
-            if not hourly or "time" not in hourly:
-                raise ValueError(f"Unexpected response for {lat},{lon},{year}: {payload}")
-
-            site_lat = payload["latitude"]
-            site_lon = payload["longitude"]
-
-            data = pd.DataFrame(hourly)
-            data["timestamp"] = pd.to_datetime(data["time"])
-            return data, site_lat, site_lon
-
-        except Exception as e:
-            last_err = e
-            time.sleep(2 ** attempt)  # backoff: 1s, 2s, 4s
-
-    raise RuntimeError(f"Failed after {retries} attempts for {lat},{lon},{year}: {last_err}")
+    return fetch_weather_data(
+        lat, lon, f"{year}-06-02", f"{year}-06-02",
+        attributes, timezone=timezone, session=session, retries=retries,
+    )
 
 
 def read_input_file(input_path):
@@ -112,9 +89,9 @@ def read_input_file(input_path):
     return df
 
 
-def find_nearest_point(input_csv, output_csv, attributes=DEFAULT_ATTRIBUTES,
+def find_nearest_point(input_path, output_path, attributes=DEFAULT_ATTRIBUTES,
                         timezone="UTC", rate_limit_sec=0.0):
-    df = read_input_file(input_csv)
+    df = read_input_file(input_path)
     df["year"] = df["timestamp"].dt.year
 
     session = requests.Session()
@@ -137,9 +114,7 @@ def find_nearest_point(input_csv, output_csv, attributes=DEFAULT_ATTRIBUTES,
             data, site_lat, site_lon = cache[key]
 
         # Find nearest timestamp
-        time_diffs = (data["timestamp"] - row["timestamp"]).abs()
-        nearest_idx = time_diffs.idxmin()
-        nearest_row = data.loc[nearest_idx]
+        nearest_row, time_diff = nearest_data_row(data, row["timestamp"])
 
         result = {
             "object_id": row["object_id"],
@@ -149,7 +124,7 @@ def find_nearest_point(input_csv, output_csv, attributes=DEFAULT_ATTRIBUTES,
             "matched_site_lat": site_lat,
             "matched_site_lon": site_lon,
             "matched_timestamp": nearest_row["timestamp"],
-            "time_diff_minutes": time_diffs.loc[nearest_idx].total_seconds() / 60,
+            "time_diff_minutes": time_diff.total_seconds() / 60,
         }
         for attr_col in data.columns:
             if attr_col not in ("time", "timestamp"):
@@ -158,15 +133,15 @@ def find_nearest_point(input_csv, output_csv, attributes=DEFAULT_ATTRIBUTES,
         results.append(result)
 
     out_df = pd.DataFrame(results)
-    out_df.to_csv(output_csv, index=False)
-    print(f"Wrote {len(out_df)} rows to {output_csv}", file=sys.stderr)
+    write_output_file(out_df, output_path)
+    print(f"Wrote {len(out_df)} rows to {output_path}", file=sys.stderr)
     return out_df
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Find nearest Open-Meteo historical weather data point for lat/lon/time rows.")
-    parser.add_argument("input_csv", help="Input CSV or XLSX with columns: object_id, lat, lon, time (or date+time)")
-    parser.add_argument("output_csv", help="Output CSV path")
+    parser.add_argument("input_path", help="Input CSV or XLSX with columns: object_id, lat, lon, time (or date+time)")
+    parser.add_argument("output_path", help="Output path; writes XLSX if it ends in .xlsx/.xls, otherwise CSV")
     parser.add_argument("--attributes", default=DEFAULT_ATTRIBUTES,
                          help=f"Comma-separated Open-Meteo hourly variables (default: {DEFAULT_ATTRIBUTES})")
     parser.add_argument("--timezone", default="UTC",
@@ -177,7 +152,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     find_nearest_point(
-        args.input_csv, args.output_csv,
+        args.input_path, args.output_path,
         attributes=args.attributes, timezone=args.timezone,
         rate_limit_sec=args.rate_limit_sec,
     )
